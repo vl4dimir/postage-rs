@@ -344,7 +344,7 @@ impl<T> Slot<T> {
 
     fn mark_read_in_range(&self, min: usize, max: usize, readers: usize) {
         // prevent the index from changing while maintenance is performed
-        let _read = self.data.read();
+        let mut data_write = self.data.write();
         let index = self.index.load(Ordering::Acquire);
         if index >= min && index < max {
             let reads = 1 + self.reads.fetch_add(1, Ordering::AcqRel);
@@ -358,6 +358,10 @@ impl<T> Slot<T> {
             );
 
             if reads >= readers {
+                // Last read, take() from our Option so that the last reader owns the last remaining
+                // reference to this data. Otherwise the contained value will never be dropped,
+                // which leads to memory leaks if T is a shared pointer.
+                data_write.take();
                 self.on_release.notify();
             }
         }
@@ -394,6 +398,9 @@ impl<T> Slot<T> {
 
     fn notify_readers_decreased(&self, readers: &AtomicUsize) {
         if self.reads.load(Ordering::Acquire) >= readers.load(Ordering::Acquire) {
+            // Take from the slot, to prevent memory leaks when T is a shared pointer
+            self.data.write().take();
+
             self.on_release.notify();
         }
     }
@@ -426,8 +433,7 @@ where
                 return TryRead::Pending;
             }
 
-            let data_lock = self.data.read();
-
+            let mut data_write = self.data.write();
             let reads = 1 + self.reads.fetch_add(1, Ordering::AcqRel);
             #[cfg(feature = "debug")]
             log::debug!(
@@ -436,17 +442,19 @@ where
                 reads
             );
 
+            if reads >= readers.load(Ordering::Acquire) {
+                // Last read, take() from our Option so that the last reader owns the last remaining
+                // reference to this data. Otherwise the contained value will never be dropped,
+                // which leads to memory leaks if T is a shared pointer.
+                let out_data = data_write.take().unwrap();
+                self.on_release.notify();
+                return TryRead::Ready(out_data);
+            }
+
             // the only way the slot could be uninitialized is if `index` is 0,
             // but readers are initialized with index: 1
             // if the slot index was 0, then the above code would have returned TryRead::Pending
-            let data_ref = data_lock.as_ref().unwrap();
-            let data_cloned = data_ref.clone();
-
-            if reads >= readers.load(Ordering::Acquire) {
-                self.on_release.notify();
-            }
-
-            break TryRead::Ready(data_cloned);
+            return TryRead::Ready(data_write.as_ref().unwrap().clone());
         }
     }
 }

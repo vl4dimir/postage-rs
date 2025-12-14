@@ -179,8 +179,6 @@ impl<T> fmt::Debug for Receiver<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::Pin;
-
     use crate::{
         sink::{PollSend, Sink},
         stream::{PollRecv, Stream},
@@ -188,6 +186,8 @@ mod tests {
         Context,
     };
     use futures_test::task::new_count_waker;
+    use std::pin::Pin;
+    use std::sync::Arc;
 
     use super::{channel, Receiver, Sender};
 
@@ -773,6 +773,24 @@ mod tests {
             PollSend::Pending(Message(3)),
             Pin::new(&mut tx).poll_send(&mut cx, Message(3))
         );
+    }
+
+    #[test]
+    fn take_from_slot_on_last_read() {
+        let (mut sender, mut receiver) = channel(1);
+
+        let strong = Arc::new(Message(0));
+        let weak = Arc::downgrade(&strong);
+        assert!(sender.try_send(strong).is_ok());
+        assert!(weak.upgrade().is_some());
+
+        assert!(receiver.try_recv().is_ok());
+
+        // Verify that no strong reference was left in the buffer – after the last read, the last
+        // strong reference should have been moved out of the internal buffer and into try_recv()'s
+        // return value. Since that reference is used only in the assert!() and is then immediately
+        // dropped, the dangling weak reference should no longer be upgradeable.
+        assert!(weak.upgrade().is_none());
     }
 }
 
